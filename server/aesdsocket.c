@@ -21,6 +21,8 @@ const char PORT[]     = "9000";
 const int  BACKLOG    = 4;
 const char FILENAME[] = "/var/tmp/aesdsocketdata";
 
+#define DEFAULT_BUF_SIZE (1024)
+
 const int RETURN_FAILURE = -1;
 
 bool signal_caught = false;
@@ -36,12 +38,104 @@ typedef struct accept_thread_data{
 } accept_thread_data_t;
 
 
-void* accept_thr_func(void* thread_param){
+
+
+int send_file_content(int client_fd);
+
+void *accept_thr_func(void *thread_param){
     printf("Hello from accept_thr_func\n");
+    accept_thread_data_t *acctdata = (accept_thread_data_t*) thread_param;
+    printf("client_fd = %d\n", acctdata->client_fd);
+
+
+    char buf[DEFAULT_BUF_SIZE] = { 0 };
+    ssize_t bytes = 0;
+    ssize_t total_bytes = 0;
+    while (    (bytes = recv(acctdata->client_fd, buf, sizeof(buf), 0)  ) > 0    ){
+        // TODO: protect outfile with mutex
+        int mtx_rc = pthread_mutex_lock(acctdata->mutex_ptr);
+
+        if (mtx_rc != 0){
+            // unsuccessful locking
+            syslog(LOG_ERR, "Unsuccessful locking in thread");
+            break;
+        }
+        
+        size_t res_writetofile = fwrite(buf, sizeof buf[0], (size_t) bytes, acctdata->outfile);
+
+        mtx_rc = pthread_mutex_unlock(acctdata->mutex_ptr);
+
+        if (mtx_rc != 0){
+            // unsuccessful locking
+            syslog(LOG_ERR, "Unsuccessful unlocking in thread");
+            break;
+        }
+        
+        if (res_writetofile < bytes){
+            syslog(LOG_ERR, "Failed to write to file %s, errno = %d: %s", FILENAME, errno, strerror(errno));
+            //failure = true;
+            break;
+        }
+        
+        total_bytes += bytes;
+        
+        if (buf[bytes-1] == '\n'){
+            if (send_file_content(acctdata->client_fd) < 0){
+                syslog(LOG_ERR, "ERROR: could not send file contents");
+            }
+        }
+        memset(buf, 0, sizeof buf);
+    }
+    if (bytes < 0){
+        if (errno == EINTR){
+            // terminate thread
+            //break;
+        }
+        else{
+            syslog(LOG_ERR, "Failed on recv(), errno = %d: %s", errno, strerror(errno));
+            //failure = true;
+            //break;
+        }
+    }
     return thread_param;
 }
 
-void* timer_thr_func(void *thread_param){
+void *timer_thr_func(void *thread_param){
+    /*
+    accept_thread_data_t *acctdata         = (accept_thread_data_t*) thread_param;
+    FILE                 *outfd            = acctdata->outfile;
+    pthread_mutex_t      *mtx              = acctdata->mutex_ptr;
+
+    */
+    char                 timestr[100]      = { 0 };
+    time_t               t                 = time(NULL);
+    struct tm            *ltime            = localtime(&t);
+    const char           tformat[]         = "timestamp:%a, %d %b %Y %T %z";
+    //Get RFC2822 complient time format
+
+    //"%a, %d %b %Y %T %z"
+    strftime(timestr, sizeof(timestr), tformat, ltime);
+    
+    // Lock file!
+    int rc = 0;
+    ////////////pthread_mutex_lock(mtx);
+    if (rc != 0){
+        //thread_func_args->thread_complete_success = false;
+        //return thread_param;
+    }
+
+    // Write current wall time to the file
+    printf("%s\n", timestr);
+    
+    
+    // Unlock file!
+    ////////////rc = pthread_mutex_unlock(mtx);
+    if (rc != 0){
+        //thread_func_args->thread_complete_success = false;
+        //return thread_param;
+    }
+    //thread_func_args->thread_complete_success = true;
+
     return thread_param;
 }
     
@@ -108,7 +202,7 @@ int send_file_content(int client_fd){
         return -1;
     }
 
-    char buf[1024] = { 0 };
+    char buf[DEFAULT_BUF_SIZE] = { 0 };
     int total_bytes_read = 0;
     int total_bytes_sent = 0;
     size_t bytes_read = 0;
@@ -192,6 +286,11 @@ void daemonize()
 int main(int argc, char** argv){
     const bool daemon_mode = (argc > 1 && strcmp(argv[1], "-d") == 0);
 
+    timer_thr_func(NULL);
+
+    exit(0);
+
+    
     
     openlog(NULL, 0, LOG_USER);
 
@@ -263,8 +362,9 @@ int main(int argc, char** argv){
             syslog(LOG_ERR, "Was not able to allocate enough memory for thread data\n");
         }
 
-        acc_thr_data->outfile = outfile;
+        acc_thr_data->outfile   = outfile;
         acc_thr_data->mutex_ptr = &mutex;
+        acc_thr_data->client_fd = client_fd;
         
 
         
@@ -284,39 +384,7 @@ int main(int argc, char** argv){
         syslog(LOG_INFO, "Accepted connection from %s", ip);
 
 
-        char buf[1024] = { 0 };
-        ssize_t bytes = 0;
-        ssize_t total_bytes = 0;
-        while (    (bytes = recv(client_fd, buf, sizeof(buf), 0)  ) > 0    ){
-            size_t res_writetofile = fwrite(buf, sizeof buf[0], (size_t) bytes, outfile);
-            if (res_writetofile < bytes){
-                syslog(LOG_ERR, "Failed to write to file %s, errno = %d: %s", FILENAME, errno, strerror(errno));
-                fclose(outfile);
-                failure = true;
-                break;
-            }
 
-            fflush(outfile);
-            total_bytes += bytes;
-
-            if (buf[bytes-1] == '\n'){
-                if (send_file_content(client_fd) < 0){
-                    syslog(LOG_ERR, "ERROR: could not send file contents");
-                }
-            }
-            memset(buf, 0, sizeof buf);
-        }
-        if (bytes < 0){
-            if (errno == EINTR){
-                signal_caught = true;
-                break;
-            }
-            else{
-                syslog(LOG_ERR, "Failed on recv(), errno = %d: %s", errno, strerror(errno));
-                failure = true;
-                break;
-            }
-        }
 
         fclose(outfile);
         syslog(LOG_INFO, "Closed connection from %s", ip);

@@ -9,5 +9,8 @@ test.sh.log
 .github/workflows/actions-runner/
 actions-runner/*
 aesdsocket
+server/prototype_units
 server/aesdsocket
+server/alarm
+server/thread_timer
 server/valgrind-out.txt
